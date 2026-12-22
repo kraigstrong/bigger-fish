@@ -5,7 +5,8 @@ on:
   # Nothing runs on a push to main: a pull request already tested its merge into main. Nightly, or by hand from
   # the Actions tab, main runs every test with coverage, which catches two pull requests that pass alone but
   # break together, and Bigger Fish re-plans every Shallow Reef spec, where a pull request checks a sample
-  # (MeetingPlannerTests).
+  # (MeetingPlannerTests). A nightly run skips the tests when main's commit already passed them all in the past
+  # week, so a quiet main is tested weekly, which still catches a runner image or Xcode update breaking the build.
   schedule:
     - cron: '17 9 * * *'
   workflow_dispatch:
@@ -17,10 +18,14 @@ concurrency:
 jobs:
   # Which apps to test. A pull request tests only the app it changes; the project tests both apps; FishKit, CI,
   # or any file this doesn't know tests everything; and notes, docs, art sources, scripts, and App Store listing
-  # text aren't built, so they test nothing. The nightly run tests everything.
+  # text aren't built, so they test nothing. The nightly run tests everything, or nothing if main hasn't
+  # changed since a full pass in the past week.
   changes:
     name: Changes
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read  # to look up earlier nightly runs
     outputs:
       matrix: ${{ steps.pick.outputs.matrix }}
     steps:
@@ -30,7 +35,27 @@ jobs:
 
       - name: Pick the jobs to run
         id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          # Prints the latest run in the past week that passed every test on this commit, if there is one. A
+          # nightly run that skipped the tests also counts as a success, so check that the FishKit job ran: only
+          # a run that tests everything has it, besides pull requests, which are left out.
+          recent_full_pass() {
+            local since run
+            since=$(date -u -d '7 days ago' +%Y-%m-%dT%H:%M:%SZ)
+            for run in $(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --status success \
+                --created ">=$since" --limit 50 --json databaseId,event \
+                --jq '.[] | select(.event != "pull_request") | .databaseId'); do
+              if [ "$(gh run view "$run" --json jobs \
+                  --jq 'any(.jobs[]; .name == "FishKit" and .conclusion == "success")')" = true ]; then
+                echo "$run"
+                return
+              fi
+            done
+          }
+
           math_reef=false bigger_fish=false fishkit=false
           case "$GITHUB_EVENT_NAME" in
             pull_request)
@@ -51,6 +76,16 @@ jobs:
                   *) math_reef=true bigger_fish=true fishkit=true ;;
                 esac
               done <<< "$changed"
+              ;;
+            schedule)
+              # If the lookup fails, it finds no pass, and the tests run.
+              pass=$(recent_full_pass || true)
+              if [ -n "$pass" ]; then
+                echo "Skipped: $GITHUB_SHA passed every test in run $pass, in the past week." \
+                  | tee -a "$GITHUB_STEP_SUMMARY"
+              else
+                math_reef=true bigger_fish=true fishkit=true
+              fi
               ;;
             *) math_reef=true bigger_fish=true fishkit=true ;;
           esac
